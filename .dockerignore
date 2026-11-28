@@ -1,0 +1,9 @@
+.git
+.env
+cookies.txt
+downloads/
+__pycache__/
+*.pyc
+venv/
+.venv/
+*.exe

@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: youtube-download-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: CACHE_CHANNEL_ID
+        sync: false
+      - key: ADMIN_ID
+        sync: false

@@ -16,7 +16,9 @@ import io
 import json
 import os
 import re
+import shutil
 import traceback
+from aiohttp import web
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -26,7 +28,14 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 
 DOWNLOADS_DIR = "downloads"
 RESULTS_PER_PAGE = 5
+COOKIES_FILE = "cookies.txt"
+# Render кладе Secret Files у /etc/secrets (лише читання), а yt-dlp
+# перезаписує cookies після кожного завантаження – тому копіюємо локально.
+SECRET_COOKIES = "/etc/secrets/cookies.txt"
 # ================================================
+
+if os.path.exists(SECRET_COOKIES):
+    shutil.copy(SECRET_COOKIES, COOKIES_FILE)
 
 ytmusic = YTMusic()
 bot = Bot(token=BOT_TOKEN)
@@ -141,6 +150,8 @@ def download_audio(video_id: str):
         "outtmpl": out_tmpl,
         "quiet": True,
     }
+    if not os.path.exists(COOKIES_FILE):
+        ydl_opts.pop("cookiefile")
 
     with YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(video_id, download=True)
@@ -327,7 +338,25 @@ async def manual_cache_audio(message: Message):
     await status.edit_text(f"Готово! Пісню прив'язано до ID `{video_id}`.")
 
 
+async def health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def start_health_server():
+    # Render (Web Service) чекає відкритий порт; цей же URL пінгує
+    # UptimeRobot / cron-job.org, щоб free-інстанс не засинав.
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 10000))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    print(f"Health-сервер слухає порт {port}")
+
+
 async def main():
+    await start_health_server()
     print("Бот запущений і готовий до роботи!")
     await dp.start_polling(bot)
 
