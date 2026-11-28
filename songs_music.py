@@ -41,6 +41,7 @@ ytmusic = YTMusic()
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 user_searches = {}
+download_lock = asyncio.Lock()
 
 
 async def get_db_from_telegram() -> dict:
@@ -143,7 +144,7 @@ def download_audio(video_id: str):
         "format": "ba/b",
         "writethumbnail": True,
         "cookiefile": "cookies.txt",
-        "js_runtimes": {"deno": {}, "node": {}},
+        "js_runtimes": {"quickjs": {}, "node": {}},
         "remote_components": ["ejs:github"],
         "postprocessors": [
             {
@@ -287,10 +288,17 @@ async def process_download(callback: CallbackQuery):
         await bot.send_audio(chat_id=callback.from_user.id, audio=tracks[video_id], caption="Готово!")
         return
 
-    status_msg = await bot.send_message(callback.from_user.id, "⬇️ Завантажую та обробляю аудіо...")
+    if download_lock.locked():
+        status_msg = await bot.send_message(callback.from_user.id, "⏳ Інша пісня ще обробляється, ти в черзі...")
+    else:
+        status_msg = await bot.send_message(callback.from_user.id, "⬇️ Завантажую та обробляю аудіо...")
 
     try:
-        info = await asyncio.to_thread(download_audio, video_id)
+        # По одному завантаженню за раз: на free Render лише 512 МБ пам'яті
+        async with download_lock:
+            if status_msg.text.startswith("⏳"):
+                await status_msg.edit_text("⬇️ Завантажую та обробляю аудіо...")
+            info = await asyncio.to_thread(download_audio, video_id)
         mp3_path = info["mp3_path"]
         jpg_path = info["jpg_path"]
         webp_path = info["webp_path"]
@@ -310,8 +318,9 @@ async def process_download(callback: CallbackQuery):
         )
         new_file_id = cache_msg.audio.file_id
 
-        tracks[video_id] = new_file_id
-        db["tracks"] = tracks
+        # Свіжа копія бази: поки качали, інші пісні могли додатися
+        db = await get_db_from_telegram()
+        db.setdefault("tracks", {})[video_id] = new_file_id
         await save_db_to_telegram(db)
 
         await bot.send_audio(chat_id=callback.from_user.id, audio=new_file_id, caption="Готово!")
