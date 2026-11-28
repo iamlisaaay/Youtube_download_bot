@@ -97,12 +97,21 @@ def clean_audio_metadata(raw_title: str, uploader: str):
     if len(parts) == 2:
         artist, title = parts[0].strip(), parts[1].strip()
     else:
-        artist, title = uploader.strip(), clean_title.strip()
+        # Авто-канали YouTube Music називаються «Виконавець - Topic»
+        artist = re.sub(r"(?i)\s*[-–—]\s*topic$", "", uploader).strip()
+        title = clean_title.strip()
 
     if title.lower().startswith(artist.lower()):
         title = title[len(artist):].strip("-–—: ")
 
     return artist or "Unknown Artist", title or "Unknown Title"
+
+
+def make_filename(artist: str, title: str) -> str:
+    # «Виконавець - Трек.mp3» без символів, заборонених у назвах файлів
+    name = f"{artist} - {title}" if artist != "Unknown Artist" else title
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name).strip(" .")
+    return (name[:120] or "track") + ".mp3"
 
 
 def search_youtube(query: str, limit: int = 15):
@@ -288,7 +297,8 @@ async def process_download(callback: CallbackQuery):
 
         artist, title = clean_audio_metadata(
             info["raw_title"], info["uploader"])
-        audio_file = FSInputFile(mp3_path)
+        audio_file = FSInputFile(
+            mp3_path, filename=make_filename(artist, title))
         thumb_file = FSInputFile(jpg_path) if jpg_path else None
 
         cache_msg = await bot.send_audio(
