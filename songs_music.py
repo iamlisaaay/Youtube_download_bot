@@ -134,8 +134,8 @@ def download_audio(video_id: str):
         "format": "ba/b",
         "writethumbnail": True,
         "cookiefile": "cookies.txt",
-        "js_runtimes": {"node": {}},
-        "remote_components": {"ejs": "github"},
+        "js_runtimes": {"deno": {}, "node": {}},
+        "remote_components": ["ejs:github"],
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
