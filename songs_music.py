@@ -14,10 +14,13 @@ from aiogram import Bot, Dispatcher, F
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import shutil
+import time
 import traceback
+from collections import deque
 from aiohttp import web
 from dotenv import load_dotenv
 load_dotenv()
@@ -41,7 +44,87 @@ ytmusic = YTMusic()
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 user_searches = {}
-download_lock = asyncio.Lock()
+
+# ---------- Черга завантажень ----------
+# На free Render лише 512 МБ пам'яті – одне завантаження бере ~320 МБ,
+# тому качаємо строго по одній пісні, а решта чекає в черзі.
+MAX_QUEUE = 15            # скільки пісень максимум може чекати
+MAX_PER_USER = 2          # скільки пісень одна людина може мати в черзі
+DEFAULT_DURATION = 150    # сек на пісню, поки нема власних замірів
+recent_durations = deque(maxlen=5)  # скільки тривали останні завантаження
+pending_jobs: list["DownloadJob"] = []
+current_job: "DownloadJob | None" = None
+job_added = asyncio.Event()
+
+
+class Waiter:
+    """Людина, яка чекає пісню, і її повідомлення зі статусом."""
+
+    def __init__(self, user_id: int, msg: Message):
+        self.user_id = user_id
+        self.msg = msg
+        self.shown_text = msg.text
+
+
+class DownloadJob:
+    def __init__(self, video_id: str):
+        self.video_id = video_id
+        self.waiters: list[Waiter] = []  # однакову пісню качаємо один раз для всіх
+        self.started_at: float | None = None
+
+
+def avg_duration() -> float:
+    if recent_durations:
+        return sum(recent_durations) / len(recent_durations)
+    return DEFAULT_DURATION
+
+
+def format_minutes(seconds: float) -> str:
+    return f"~{max(1, math.ceil(seconds / 60))} хв"
+
+
+def status_text(job: DownloadJob) -> str:
+    avg = avg_duration()
+    if job is current_job:
+        left = avg - (time.monotonic() - job.started_at)
+        return f"⬇️ Завантажую та обробляю аудіо... Орієнтовно {format_minutes(max(left, 30))}."
+    ahead = pending_jobs.index(job)
+    # Скільки лишилось поточній пісні + ті, що попереду в черзі + своя
+    current_left = 0
+    if current_job:
+        current_left = max(avg - (time.monotonic() - current_job.started_at), 30)
+    wait = current_left + ahead * avg + avg
+    before = ahead + (1 if current_job else 0)
+    if before == 0:
+        return f"⬇️ Починаю завантаження... Орієнтовно {format_minutes(wait)}."
+    return (f"⏳ Ти в черзі, перед тобою пісень: {before}.\n"
+            f"Орієнтовно {format_minutes(wait)} до готовності.")
+
+
+async def refresh_statuses():
+    jobs = ([current_job] if current_job else []) + pending_jobs
+    for job in jobs:
+        text = status_text(job)
+        for w in job.waiters:
+            if w.shown_text == text:
+                continue
+            try:
+                await w.msg.edit_text(text)
+                w.shown_text = text
+            except Exception:
+                pass  # повідомлення видалили – не страшно
+
+
+def jobs_of_user(user_id: int) -> int:
+    jobs = ([current_job] if current_job else []) + pending_jobs
+    return sum(any(w.user_id == user_id for w in j.waiters) for j in jobs)
+
+
+def find_job(video_id: str) -> "DownloadJob | None":
+    for job in ([current_job] if current_job else []) + pending_jobs:
+        if job.video_id == video_id:
+            return job
+    return None
 
 
 async def get_db_from_telegram() -> dict:
@@ -288,20 +371,77 @@ async def process_download(callback: CallbackQuery):
         await bot.send_audio(chat_id=callback.from_user.id, audio=tracks[video_id], caption="Готово!")
         return
 
-    if download_lock.locked():
-        status_msg = await bot.send_message(callback.from_user.id, "⏳ Інша пісня ще обробляється, ти в черзі...")
-    else:
-        status_msg = await bot.send_message(callback.from_user.id, "⬇️ Завантажую та обробляю аудіо...")
+    user_id = callback.from_user.id
+    job = find_job(video_id)
+
+    if job and any(w.user_id == user_id for w in job.waiters):
+        await bot.send_message(user_id, "Ця пісня вже в черзі, трошки зачекай 🙂")
+        return
+    if jobs_of_user(user_id) >= MAX_PER_USER:
+        await bot.send_message(
+            user_id, f"⏳ У тебе вже {MAX_PER_USER} пісні в черзі. Дочекайся їх, а потім обирай наступну.")
+        return
+    if not job and len(pending_jobs) >= MAX_QUEUE:
+        await bot.send_message(user_id, "😵 Зараз забагато запитів. Спробуй, будь ласка, за кілька хвилин.")
+        return
+
+    if not job:  # нова пісня – в кінець черги
+        job = DownloadJob(video_id)
+        pending_jobs.append(job)
+        job_added.set()
+
+    status_msg = await bot.send_message(user_id, status_text(job))
+    job.waiters.append(Waiter(user_id, status_msg))
+
+
+async def download_worker():
+    """Бере пісні з черги по одній і розсилає результат усім, хто чекав."""
+    global current_job
+    while True:
+        if not pending_jobs:
+            job_added.clear()
+            await job_added.wait()
+            continue
+
+        job = pending_jobs.pop(0)
+        current_job = job
+        job.started_at = time.monotonic()
+        await refresh_statuses()
+        try:
+            await process_job(job)
+            recent_durations.append(time.monotonic() - job.started_at)
+        except Exception as e:
+            traceback.print_exc()
+            for w in job.waiters:
+                try:
+                    await w.msg.edit_text(f"❌ Сталася помилка: {e}")
+                except Exception:
+                    pass
+        finally:
+            current_job = None  # статуси решти оновляться, коли візьмемо наступну
+
+
+async def process_job(job: DownloadJob):
+    video_id = job.video_id
+
+    # Пісню могли додати в кеш, поки вона чекала в черзі
+    tracks = (await get_db_from_telegram()).get("tracks", {})
+    if video_id in tracks:
+        await deliver(job, tracks[video_id])
+        return
+
+    # Качаємо в окремому потоці, а раз на хвилину оновлюємо таймери в черзі
+    download = asyncio.create_task(asyncio.to_thread(download_audio, video_id))
+    while True:
+        done, _ = await asyncio.wait({download}, timeout=60)
+        if done:
+            break
+        await refresh_statuses()
+    info = download.result()
 
     try:
-        # По одному завантаженню за раз: на free Render лише 512 МБ пам'яті
-        async with download_lock:
-            if status_msg.text.startswith("⏳"):
-                await status_msg.edit_text("⬇️ Завантажую та обробляю аудіо...")
-            info = await asyncio.to_thread(download_audio, video_id)
         mp3_path = info["mp3_path"]
         jpg_path = info["jpg_path"]
-        webp_path = info["webp_path"]
 
         artist, title = clean_audio_metadata(
             info["raw_title"], info["uploader"])
@@ -323,16 +463,20 @@ async def process_download(callback: CallbackQuery):
         db.setdefault("tracks", {})[video_id] = new_file_id
         await save_db_to_telegram(db)
 
-        await bot.send_audio(chat_id=callback.from_user.id, audio=new_file_id, caption="Готово!")
-        await status_msg.delete()
-
-        for p in (mp3_path, jpg_path, webp_path):
+        await deliver(job, new_file_id)
+    finally:
+        for p in (info["mp3_path"], info["jpg_path"], info["webp_path"]):
             if p and os.path.exists(p):
                 os.remove(p)
 
-    except Exception as e:
-        traceback.print_exc()
-        await status_msg.edit_text(f"❌ Сталася помилка: {e}")
+
+async def deliver(job: DownloadJob, file_id: str):
+    for w in job.waiters:
+        try:
+            await bot.send_audio(chat_id=w.user_id, audio=file_id, caption="Готово!")
+            await w.msg.delete()
+        except Exception:
+            traceback.print_exc()
 
 
 @dp.message(F.audio)
@@ -376,6 +520,7 @@ async def start_health_server():
 
 async def main():
     await start_health_server()
+    worker = asyncio.create_task(download_worker())  # noqa: F841 – тримаємо посилання
     print("Бот запущений і готовий до роботи!")
     await dp.start_polling(bot)
 
